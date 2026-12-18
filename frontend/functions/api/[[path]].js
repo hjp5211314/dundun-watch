@@ -729,61 +729,59 @@ async function checkSite(site, checkTime) {
 }
 
 async function batchCheckSSLCertificates(sites) {
-  try {
-    const validSites = Array.isArray(sites) ? sites.filter(site => site && site.url) : [];
-    if (validSites.length === 0) {
-      return {};
+  const certMap = {};
+  const validSites = Array.isArray(sites) ? sites.filter(site => site && site.url) : [];
+  if (validSites.length === 0) {
+    return certMap;
+  }
+
+  for (let i = 0; i < validSites.length; i++) {
+    const site = validSites[i];
+
+    let hostname;
+    try {
+      hostname = new URL(site.url).hostname;
+    } catch {
+      continue;
     }
 
-    const domains = validSites
-      .map(site => {
-        try {
-          return new URL(site.url).hostname;
-        } catch {
-          return null;
+    try {
+      const response = await fetch(
+        `https://www.upma.cn/api/tools/ssl-check?domain=${encodeURIComponent(hostname)}`,
+        {
+          headers: { 'Accept': 'application/json' },
+          signal: AbortSignal.timeout(20000)
         }
-      })
-      .filter(Boolean);
+      );
 
-    if (domains.length === 0) {
-      return {};
-    }
+      if (response.ok) {
+        const data = await response.json();
 
-    const response = await fetch('https://zssl.com/api/ssl/check', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        domains,
-        IPVersion: 'default'
-      })
-    });
-
-    const data = await response.json();
-    const certMap = {};
-
-    if (data && Array.isArray(data.results)) {
-      data.results.forEach(result => {
-        if (result && result.data && result.result === 'success') {
-          const certData = result.data;
-          certMap[result.domain] = {
-            valid: true,
-            daysLeft: certData.DaysLeft,
-            issuer: certData.Issuer,
-            validFrom: certData.ValidFrom,
-            validTo: certData.ValidTo,
-            algorithm: certData.Algorithm
+        // 有 daysRemaining 字段 = 查到了证书（有效或已过期都记录）
+        if (data && typeof data.daysRemaining === 'number') {
+          const issuerO = (data.issuer && data.issuer.O) || '';
+          const issuerCN = (data.issuer && data.issuer.CN) ? ` (${data.issuer.CN})` : '';
+          certMap[hostname] = {
+            valid: data.status === 'valid',
+            daysLeft: data.daysRemaining,
+            issuer: (issuerO + issuerCN).trim() || 'Unknown',
+            validFrom: data.validFrom || null,
+            validTo: data.validTo || null,
+            algorithm: null
           };
         }
-      });
+      }
+    } catch (error) {
+      console.error(`证书检测失败 ${hostname}:`, error && error.message ? error.message : error);
     }
 
-    return certMap;
-  } catch (error) {
-    console.error('批量证书检测失败:', error && error.message ? error.message : error);
-    return {};
+    // 请求间隔 1 秒，避免对检测接口造成压力（最后一个不等待）
+    if (i < validSites.length - 1) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
   }
+
+  return certMap;
 }
 
 
@@ -1120,10 +1118,8 @@ async function updateSslCertificates(env, state) {
       if (certResults[domain]) {
         site.sslCert = certResults[domain];
         site.sslCertLastCheck = now;
-      } else {
-        site.sslCert = null;
-        site.sslCertLastCheck = now;
       }
+      // 检测失败时保留上次证书数据，下次再查（不置空、不更新检测时间）
     }
   } catch (error) {
     console.error('更新证书信息失败:', error && error.message ? error.message : error);
